@@ -5,9 +5,13 @@ What it does
   1. Downloads S&P 500 members + sectors (Wikipedia), daily prices (Yahoo Finance),
      and Fama-French 5 factors + momentum (Ken French Data Library).
   2. Builds an equal-weighted "S&P 493" benchmark (S&P 500 minus the AI basket).
-  3. Builds two AI factors:
+  3. Builds four AI factors:
        v1 = AI basket - S&P 493 (note that this is not actually the S&P 493, just a denotation for non-AI stocks)
        v2 = AI basket - comparable non-AI tech basket (long/short)
+       v3 = v2, beta-hedged: (AI - RF) - h(COMP - RF), h = beta_AI / beta_COMP
+       v4 = v2, orthogonalized: v2 - b * market, b = market beta of v2
+     v3 and v4 are market-neutral w.r.t. the chosen --market, with betas
+     estimated separately pre- and post-ChatGPT.
   4. Sanity-checks the factors (correlations with Fama-French factors).
   5. Runs, for every non-tech stock:
        R_i - RF = a + b_M(493 - RF) + SMB + HML + RMW + CMA + UMD + b_AI * AI + e
@@ -18,6 +22,9 @@ Usage
   pip install yfinance pandas pandas_datareader statsmodels matplotlib lxml requests
   python ai_factor_starter.py                 # main run (S&P 493 benchmark, AI factor v2)
   python ai_factor_starter.py --factor v1     # use the simple AI factor
+  python ai_factor_starter.py --factor v3     # market-neutral, beta-hedged
+  python ai_factor_starter.py --factor v4     # market-neutral, orthogonalized
+  python ai_factor_starter.py --market 493cw  # cap-weighted S&P 493 as market
   python ai_factor_starter.py --market sp500  # robustness: S&P 500 total return as market
   python ai_factor_starter.py --refresh       # re-download data instead of using the cache
 
@@ -43,7 +50,14 @@ AI_BASKET = ["NVDA", "MSFT", "GOOGL", "META", "AVGO", "AMD", "TSM"]
 
 # Short side of AI factor v2: large tech firms of similar size/valuation but less
 # AI exposure. PLACEHOLDER - this is a judgment call; revisit it in week 1.
+# QCOM kept (decided 2026-11-29): its high loading on the AI basket mostly reflects
+# the semiconductor cycle (4 of 7 AI stocks are semis) and was higher pre-ChatGPT.
+# Dropping QCOM is reported as a robustness check; see notes/ai_log.md.
 COMPARABLE_TECH = ["ADBE", "CRM", "CSCO", "IBM", "INTU", "ACN", "TXN", "QCOM"]
+
+# Extra tickers left out of the S&P 493 benchmarks (equal- and cap-weighted).
+# GOOG is Alphabet Class C; Alphabet is already on the AI side via GOOGL.
+BENCHMARK_EXCLUDE = ["GOOG"]
 
 # Sectors removed from the test universe ("non-tech" = everything else).
 TECH_SECTORS = ["Information Technology", "Communication Services"]
@@ -130,6 +144,51 @@ def get_ff_factors(refresh=False):
     return ff
 
 
+def get_shares_outstanding(tickers, refresh=False):
+    """Current shares outstanding (yfinance), used for approximate cap weights."""
+    path = RAW / "shares_outstanding.csv"
+    shares, missing = pd.Series(dtype=float), list(tickers)
+    if path.exists() and not refresh:
+        shares = pd.read_csv(path, index_col=0)["shares"]
+        missing = [t for t in tickers if t not in shares.index]
+        if not missing:
+            return shares
+        print(f"Shares cache is missing {len(missing)} tickers; downloading them.")
+    import yfinance as yf
+
+    new = {}
+    for i, t in enumerate(missing, 1):
+        try:
+            new[t] = yf.Ticker(t).fast_info["shares"]
+        except Exception:
+            new[t] = np.nan
+        if i % 100 == 0:
+            print(f"Downloaded shares for {i} of {len(missing)} tickers...")
+    shares = pd.concat([shares, pd.Series(new, dtype=float)])
+    shares.rename("shares").rename_axis("ticker").to_csv(path)
+    return shares
+
+
+def dedupe_dual_class(shares, members):
+    """Count dual-class companies once.
+
+    For some dual-class companies (e.g. NWS/NWSA) yfinance reports the same
+    company-wide share count for every class, so cap-weighting both would count
+    the company twice. When classes of one company report identical share counts,
+    the first class keeps them and the others get 0. Classes with different counts
+    (e.g. FOX/FOXA) are class-specific and kept as they are.
+    """
+    company = (members.drop_duplicates("ticker").set_index("ticker")["name"]
+               .str.replace(r"\s*\(Class [A-Z]\)", "", regex=True))
+    company = company[company.index.isin(shares.index)]
+    out = shares.copy()
+    for _, grp in company.groupby(company):
+        tks = list(grp.index)
+        if len(tks) > 1 and out[tks].nunique() == 1:
+            out[tks[1:]] = 0.0
+    return out
+
+
 def find_late_listings(prices, members):
     """Tickers whose first available price is on/after LATE_LISTING_CUTOFF."""
     first = pd.to_datetime(pd.Series({t: prices[t].first_valid_index() for t in prices.columns}))
@@ -144,21 +203,40 @@ def find_late_listings(prices, members):
 # ----------------------------------------------------------------------------
 # 2. FACTORS
 # ----------------------------------------------------------------------------
-def build_factors(members, rets, ff, exclude=()):
-    """S&P 493 benchmark and AI factors v1/v2, aligned with Fama-French dates.
+def cap_weighted_return(rets, prices, shares, tickers):
+    """Daily return of a cap-weighted portfolio of `tickers`.
 
-    Tickers in `exclude` (late listings) are left out of every basket.
+    Weight on day t = current shares outstanding x price on day t-1 (previous
+    day, so no look-ahead), renormalized over stocks with a return that day.
+    Approximation: share counts are held at today's level (ignores buybacks and
+    issuance), and adjusted prices make weights drift like buy-and-hold.
+    """
+    tks = [t for t in tickers if t in rets.columns and shares.get(t, 0) > 0]
+    cap = prices[tks].shift(1) * shares[tks]
+    r = rets[tks]
+    w = cap.where(r.notna())
+    return (w * r).sum(axis=1, min_count=1) / w.sum(axis=1, min_count=1)
+
+
+def build_factors(members, rets, ff, exclude=(), prices=None, shares=None):
+    """S&P 493 benchmarks and AI factors v1/v2, aligned with Fama-French dates.
+
+    Tickers in `exclude` (late listings) are left out of every basket. If
+    `prices` and `shares` are given, also builds the cap-weighted MKT_493CW.
     """
     exclude = set(exclude)
     ai = [t for t in AI_BASKET if t in rets.columns and t not in exclude]
     comp = [t for t in COMPARABLE_TECH if t in rets.columns and t not in exclude]
     non_ai = [t for t in members["ticker"]
-              if t in rets.columns and t not in AI_BASKET and t not in exclude]
+              if t in rets.columns and t not in AI_BASKET and t not in exclude
+              and t not in BENCHMARK_EXCLUDE]
 
     f = pd.DataFrame(index=rets.index)
     f["AI_basket"] = rets[ai].mean(axis=1)
     f["COMP_tech"] = rets[comp].mean(axis=1)
     f["MKT_493"] = rets[non_ai].mean(axis=1)      # equal-weighted S&P 493
+    if shares is not None:
+        f["MKT_493CW"] = cap_weighted_return(rets, prices, shares, non_ai)  # cap-weighted
     if "^SP500TR" in rets.columns:
         f["MKT_SP500"] = rets["^SP500TR"]
     f["AI_v1"] = f["AI_basket"] - f["MKT_493"]
@@ -166,21 +244,95 @@ def build_factors(members, rets, ff, exclude=()):
 
     f = f.join(ff, how="inner").dropna(subset=["AI_v1", "AI_v2", "MKT_493", "RF"])
     f["MKT_493_RF"] = f["MKT_493"] - f["RF"]
+    if "MKT_493CW" in f:
+        f["MKT_493CW_RF"] = f["MKT_493CW"] - f["RF"]
     if "MKT_SP500" in f:
         f["MKT_SP500_RF"] = f["MKT_SP500"] - f["RF"]
     return f
 
 
+def add_market_neutral(f, mkt_col):
+    """Add market-neutral versions of AI_v2, neutral to `mkt_col`.
+
+    AI_v3 (beta-hedged):    (AI_basket - RF) - h * (COMP_tech - RF),  h = beta_AI / beta_COMP
+    AI_v4 (orthogonalized): AI_v2 - b * market,                       b = market beta of AI_v2
+
+    Betas are simple market-only (CAPM) betas, estimated separately for the pre- and
+    post-ChatGPT periods, because the AI basket's beta shifts between them; a single
+    full-sample beta would leave market exposure inside each sub-period.
+    """
+    f = f.copy()
+    m = f[mkt_col]
+    ai_ex = f["AI_basket"] - f["RF"]
+    comp_ex = f["COMP_tech"] - f["RF"]
+    post = f.index >= pd.Timestamp(CHATGPT_DATE)
+    f["AI_v3"] = np.nan
+    f["AI_v4"] = np.nan
+
+    def beta(s, mask):
+        return s[mask].cov(m[mask]) / m[mask].var()
+
+    rows = []
+    for period, mask in [("pre", ~post), ("post", post)]:
+        b_ai, b_comp, b_v2 = beta(ai_ex, mask), beta(comp_ex, mask), beta(f["AI_v2"], mask)
+        h = b_ai / b_comp
+        f.loc[mask, "AI_v3"] = ai_ex[mask] - h * comp_ex[mask]
+        f.loc[mask, "AI_v4"] = f.loc[mask, "AI_v2"] - b_v2 * m[mask]
+        rows.append({"period": period, "beta_AI_basket": b_ai, "beta_COMP_tech": b_comp,
+                     "hedge_ratio_h": h, "beta_AI_v2": b_v2,
+                     "beta_AI_v3_check": beta(f["AI_v3"], mask),
+                     "beta_AI_v4_check": beta(f["AI_v4"], mask)})
+
+    tbl = pd.DataFrame(rows).set_index("period").round(3)
+    tbl.to_csv(RESULTS / f"market_neutral_betas_{mkt_col}.csv")
+    print(f"\nMarket-neutral AI factors (betas vs {mkt_col}; *_check columns should be ~0):")
+    print(tbl.to_string())
+    return f
+
+
+def validate_cap_weights(rets, prices, shares, members, f, non_ai_cw):
+    """Check the cap-weight approximation and show what dominates MKT_493CW.
+
+    Builds a cap-weighted S&P 500 (all members, AI stocks included) the same way
+    as MKT_493CW and compares it with the actual S&P 500 total return index.
+    Close tracking means the 'current shares x past price' weights are good enough.
+    """
+    if "^SP500TR" not in rets.columns:
+        return
+    cw500 = cap_weighted_return(rets, prices, shares, members["ticker"])
+    d = pd.concat([cw500.rename("cw500"), rets["^SP500TR"].rename("sp500tr")], axis=1)
+    d = d.reindex(f.index).dropna()
+    diff = d["cw500"] - d["sp500tr"]
+    stats = pd.Series({
+        "corr_with_SP500TR": d["cw500"].corr(d["sp500tr"]),
+        "tracking_error_ann": diff.std() * np.sqrt(252),
+        "ann_return_cw500": d["cw500"].mean() * 252,
+        "ann_return_SP500TR": d["sp500tr"].mean() * 252,
+    }).round(4)
+    stats.to_csv(RESULTS / "cap_weight_validation.csv", header=["value"])
+    print("\nCap-weight check (rebuilt cap-weighted S&P 500 vs ^SP500TR):")
+    print(stats.to_string())
+
+    last = prices.index.max()
+    tks = [t for t in non_ai_cw if shares.get(t, 0) > 0]
+    w = (prices.loc[last, tks] * shares[tks]).dropna()
+    w = (w / w.sum()).sort_values(ascending=False)
+    print(f"\nLargest MKT_493CW weights on {last.date()} (top 10 = {w.head(10).sum():.1%} of the benchmark):")
+    print(w.head(10).round(4).to_string())
+
+
 def sanity_check(f):
-    cols = [c for c in ["AI_v1", "AI_v2", "MKT_493_RF", "Mkt-RF", "SMB", "HML", "RMW", "CMA", "UMD"] if c in f]
+    ai_cols = [c for c in ["AI_v1", "AI_v2", "AI_v3", "AI_v4"] if c in f]
+    cols = ai_cols + [c for c in ["MKT_493_RF", "MKT_493CW_RF", "Mkt-RF", "SMB", "HML", "RMW", "CMA", "UMD"]
+                      if c in f]
     corr = f[cols].corr().round(2)
     corr.to_csv(RESULTS / "factor_correlations.csv")
     print("\nFactor correlations (expect AI vs HML negative, AI vs UMD positive):")
-    print(corr.loc[["AI_v1", "AI_v2"]].to_string())
+    print(corr.loc[ai_cols].to_string())
 
     ann = pd.DataFrame({
-        "ann_return": f[["AI_v1", "AI_v2"]].mean() * 252,
-        "ann_vol": f[["AI_v1", "AI_v2"]].std() * np.sqrt(252),
+        "ann_return": f[ai_cols].mean() * 252,
+        "ann_vol": f[ai_cols].std() * np.sqrt(252),
     }).round(3)
     print("\nAI factor annualized return / volatility:")
     print(ann.to_string())
@@ -252,7 +404,7 @@ def make_charts(f, res, ai_col):
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(9, 4.5))
-    (1 + f[["AI_v1", "AI_v2"]]).cumprod().plot(ax=ax)
+    (1 + f[[c for c in ["AI_v1", "AI_v2", "AI_v3", "AI_v4"] if c in f]]).cumprod().plot(ax=ax)
     ax.axvline(pd.Timestamp(CHATGPT_DATE), color="gray", ls="--", lw=1)
     ax.text(pd.Timestamp(CHATGPT_DATE), ax.get_ylim()[1] * 0.95, " ChatGPT launch", color="gray")
     ax.set_title("Cumulative return of AI factors (growth of $1)")
@@ -277,8 +429,8 @@ def make_charts(f, res, ai_col):
 # ----------------------------------------------------------------------------
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--factor", choices=["v1", "v2"], default="v2")
-    p.add_argument("--market", choices=["493", "sp500", "ff"], default="493")
+    p.add_argument("--factor", choices=["v1", "v2", "v3", "v4"], default="v2")
+    p.add_argument("--market", choices=["493", "493cw", "sp500", "ff"], default="493")
     p.add_argument("--refresh", action="store_true")
     args = p.parse_args()
 
@@ -286,8 +438,10 @@ def main():
     tickers = sorted(set(members["ticker"]) | set(AI_BASKET) | set(COMPARABLE_TECH) | {"^SP500TR"})
     prices = get_prices(tickers, args.refresh)
     ff = get_ff_factors(args.refresh)
+    shares = dedupe_dual_class(get_shares_outstanding(list(members["ticker"]), args.refresh), members)
 
-    rets = prices.sort_index().pct_change(fill_method=None)
+    prices = prices.sort_index()
+    rets = prices.pct_change(fill_method=None)
     rets = rets.where(rets.abs() < 1.0)  # drop obviously bad prints (>100% daily moves)
 
     late = find_late_listings(prices, members)
@@ -296,13 +450,18 @@ def main():
     print(f"Excluding {len(late)} late listings (first price on/after {LATE_LISTING_CUTOFF}) "
           f"from factors and main regressions: {', '.join(late['ticker'])}")
 
-    f = build_factors(members, rets, ff, exclude=late_set)
+    ai_col = f"AI_{args.factor}"
+    mkt_col = {"493": "MKT_493_RF", "493cw": "MKT_493CW_RF",
+               "sp500": "MKT_SP500_RF", "ff": "Mkt-RF"}[args.market]
+
+    f = build_factors(members, rets, ff, exclude=late_set, prices=prices, shares=shares)
+    non_ai_cw = [t for t in members["ticker"] if t in rets.columns and t not in AI_BASKET
+                 and t not in late_set and t not in BENCHMARK_EXCLUDE]
+    validate_cap_weights(rets, prices, shares, members, f, non_ai_cw)
+    f = add_market_neutral(f, mkt_col)   # AI_v3/AI_v4 are neutral to the chosen market
     f.to_csv(CLEAN / "factors.csv")
     print(f"Factor data: {f.index.min().date()} to {f.index.max().date()} ({len(f)} days)")
     sanity_check(f)
-
-    ai_col = f"AI_{args.factor}"
-    mkt_col = {"493": "MKT_493_RF", "sp500": "MKT_SP500_RF", "ff": "Mkt-RF"}[args.market]
     test = members.loc[~members["sector"].isin(TECH_SECTORS), "ticker"]
     test = [t for t in test if t in rets.columns and t not in AI_BASKET + COMPARABLE_TECH]
     late_test = [t for t in test if t in late_set]
