@@ -1,0 +1,180 @@
+Project objective: 
+- How much non-tech stocks move with AI stocks after controlling for the market and standard risk factors, and which company traits explain the differences.
+Research question: Do non-tech S&P 500 stocks have measurable exposure to an AI factor beyond market, size, value, profitability, investment and momentum, and what explains that exposure?
+- Think of it in the context of the recent volatility in AI stocks, and how investors are trying to measure how non-AI stocks are being affected by the industry and market movements. 
+
+
+Research question: Do non-tech S&P 500 stocks have measurable exposure to an AI factor beyond market, size, value, profitability, investment and momentum, and what explains that exposure?
+Hypotheses:
+Utilities, electrical equipment and data-center REITs have positive AI beta (they benefit from AI power and infrastructure demand).
+Labor-intensive services (staffing, call centers, education) have negative AI beta (they are threatened by automation).
+AI exposure across non-tech sectors increased after ChatGPT's launch on Nov 30, 2022.
+Fundamental AI exposure, scored from 10-K text, predicts price-based AI beta.
+Why it matters: AI exposure hidden in non-tech holdings affects diversification, hedging and risk. The project also builds hands-on skill using AI as a research tool.
+Universes and definitions
+The benchmark excludes exactly the stocks in the AI basket, so the market control never contains the thing being measured.
+Group
+Role
+Starting definition
+AI basket
+Long side of the AI factor
+NVDA, MSFT, GOOGL, META, AVGO, AMD, TSM (document why each is included)
+Comparable non-AI tech
+Short side of the AI factor (v2)
+Large tech/software firms with similar size and valuation but little AI revenue; a judgment call to document
+"S&P 493" benchmark
+Market control
+S&P 500 minus the AI basket, equal-weighted (cap-weighted as an optional check)
+Test universe
+Stocks whose AI beta is estimated
+S&P 500 excluding the Information Technology and Communication Services sectors
+Robustness benchmark
+Alternative market control
+^SP500TR (S&P 500 total return) and Fama-French Mkt-RF
+
+Sample period: daily returns from Jan 2, 2018 to the present. Pre-period: 2018 to Nov 29, 2022. Post-period: Nov 30, 2022 onward.
+Returns: total returns (dividends included) throughout, as excess returns over the risk-free rate.
+Data sources
+Every source is free. The starter script pulls the first four automatically.
+Need
+Source
+Access
+Caveat
+Daily stock prices
+Yahoo Finance
+yfinance
+Occasional gaps; check missing values
+S&P 500 members and sectors
+Wikipedia list
+pd.read_html
+Current members only (survivorship bias)
+Fama-French 5 factors + momentum
+Ken French Data Library
+pandas_datareader
+In percent; divide by 100
+S&P 500 total return
+Yahoo Finance (^SP500TR)
+yfinance
+Robustness benchmark only
+10-year Treasury yield
+FRED DGS10
+pandas_datareader
+Optional rate control
+10-K text (Item 1)
+SEC EDGAR
+edgartools
+Week 3; set a user agent per SEC rules
+Occupational AI exposure
+Eloundou et al. "GPTs are GPTs" data; Felten et al. AIOE
+GitHub / paper appendix
+Map to industries with BLS data
+Employment by industry
+BLS Occupational Employment and Wage Statistics
+bls.gov downloads
+Industry codes need matching to GICS
+AI event dates
+Compiled by hand
+data/events.csv
+Cite a source for each date
+
+Methodology
+Each non-tech stock's AI beta is its coefficient on an AI factor, estimated alongside a market control without AI stocks, the Fama-French factors and momentum.
+AI factor
+v1 (simple): equal-weighted AI basket return minus the S&P 493 return.
+v2 (long/short): AI basket return minus comparable non-AI tech return. Shared tech/growth movement cancels out.
+Sanity checks: expect strongly negative loading on HML (AI stocks are growth stocks), positive on momentum, and a sharp cumulative rise in 2023–2024.
+Main regression (daily, one per test stock):
+R_i - R_f = \alpha + \beta_M (R_{493} - R_f) + \beta_S SMB + \beta_H HML + \beta_R RMW + \beta_C CMA + \beta_U UMD + \beta_{AI} AI_t + \varepsilon
+UMD is momentum. Use Newey-West (HAC) standard errors because daily errors are autocorrelated and heteroskedastic.
+Extensions
+Pre/post split: estimate before and after Nov 30, 2022, and compare AI betas.
+Rolling betas: 252-day (about 12-month) windows for the main sectors.
+Cross-section (week 3): regress AI beta on LLM-scored 10-K exposure and labor exposure.
+Robustness
+Swap the S&P 493 for ^SP500TR or Mkt-RF. AI betas should shrink, which shows the attenuation problem.
+Re-run with CAPM + AI and Carhart + AI.
+Out-of-sample: betas from 2022–2024 should predict co-movement with AI in 2025–2026.
+Five-week timeline
+Each week ends with one deliverable; week 2's AI-beta rankings are the core result everything else builds on.
+[embed: node/ba297f9b-8ed0]
+In week 3, pick Option A if building with AI is the main resume point; add Option B in week 4 if time allows.
+Starter script
+ai_factor_starter.py covers weeks 1–2 in one run: it pulls the data, builds the S&P 493 and both AI factors, and estimates AI betas for every non-tech stock.
+Setup
+pip install yfinance pandas pandas_datareader statsmodels matplotlib lxml requests
+Commands
+Command
+What it runs
+python ai_factor_starter.py
+Main spec: S&P 493 market, AI factor v2
+python ai_factor_starter.py --factor v1
+Simple AI factor (basket minus 493)
+python ai_factor_starter.py --market sp500
+Robustness: S&P 500 total return as market
+python ai_factor_starter.py --market ff
+Robustness: Fama-French Mkt-RF as market
+python ai_factor_starter.py --refresh
+Re-download data instead of using the cache
+python ai_factor_starter.py --demo
+Synthetic data with known betas; tests the pipeline without internet
+
+Outputs (in results/)
+ai_betas_<factor>_<market>.csv: per stock, AI beta, t-stat, market beta, alpha and R² for full, pre and post periods, plus the pre-to-post change.
+sector_ai_beta.csv and sector_ai_beta.png: median AI beta by sector.
+factor_correlations.csv: AI factors vs. Fama-French factors (the sanity check).
+ai_factor_cumulative.png: growth of $1 in each AI factor, with the ChatGPT launch marked.
+Repo structure
+ai-spillover/
+  ai_factor_starter.py
+  data/raw/        cached downloads (created by the script)
+  data/clean/      factors.csv
+  results/         tables and charts
+  notebooks/       exploration
+  notes/ai_log.md  prompts, AI mistakes, decisions
+Edit first: the CONFIG block at the top. COMPARABLE_TECH is a placeholder for the short side of the AI factor; choosing it carefully is a week 1 task.
+Tested: the full pipeline was run on synthetic data (--demo), where it recovers the known sector ranking. It has not yet been run on live downloads, so check the first real run for missing tickers and date gaps.
+Limitations and pitfalls
+The biggest risks are a market control that absorbs AI effects and too many tests producing false positives.
+Pitfall
+Why it matters
+How the project handles it
+Market contains AI stocks
+AI betas shrink toward zero (attenuation)
+S&P 493 benchmark; S&P 500 used only as a robustness check
+The 493 carries spillover too
+If utilities and industrials move with AI, so does their average; AI betas become relative to the average non-AI stock
+State this in the write-up; compare 493 and S&P 500 results
+AI factor picks up growth/momentum
+AI beta partly measures style, not AI
+Long/short factor v2 plus HML and momentum controls
+Survivorship bias
+Current members exclude delisted firms
+Note it; optional fix with historical membership data
+Multiple testing
+About 5% of stocks look significant by chance
+Focus on sector medians; report how many pass vs. expected
+Short post-2022 history
+About 3 years of data in the post period
+Use daily data; avoid strong claims about trends
+Look-ahead bias
+Using future information inflates results
+Out-of-sample test estimates only on earlier data
+Subjective baskets
+Results depend on which stocks are "AI"
+Document choices; test at least one alternative basket
+
+AI usage log
+Keep notes/ai_log.md updated weekly; it becomes the "how I used AI" section of the write-up.
+Prompts that worked: what you asked, what came back, how you used it.
+AI mistakes caught: wrong code, wrong finance claims, how you spotted them.
+Decisions: basket changes, method choices, and why.
+LLM scoring checks (week 3): hand-check 20 scored companies and record the agreement rate.
+References
+Fama & French (1993), Common risk factors in the returns on stocks and bonds, Journal of Financial Economics.
+Fama & French (2015), A five-factor asset pricing model, Journal of Financial Economics (SSRN working paper).
+Kenneth French Data Library: factor data and construction details.
+Eloundou, Manning, Mishkin & Rock (2023), "GPTs are GPTs: An early look at the labor market impact potential of large language models."
+Carhart (1997), "On persistence in mutual fund performance," Journal of Finance (momentum factor).
+
+git add notes/ai_log.md
+git commit -m "Document AI-assisted changes"
