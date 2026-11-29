@@ -48,6 +48,12 @@ COMPARABLE_TECH = ["ADBE", "CRM", "CSCO", "IBM", "INTU", "ACN", "TXN", "QCOM"]
 # Sectors removed from the test universe ("non-tech" = everything else).
 TECH_SECTORS = ["Information Technology", "Communication Services"]
 
+# Stocks whose first price is on/after this date have no pre-ChatGPT history
+# (mostly recent spin-offs, e.g. GEV, GEHC, SOLV, VLTO). They are excluded from
+# the benchmark, the AI factors and the main regressions, and are regressed
+# separately (post-period only) and saved for validation tests.
+LATE_LISTING_CUTOFF = CHATGPT_DATE
+
 MIN_OBS = 250       # skip stocks with less than ~1 year of data in a window
 HAC_LAGS = 5        # Newey-West lags for daily data
 
@@ -124,14 +130,30 @@ def get_ff_factors(refresh=False):
     return ff
 
 
+def find_late_listings(prices, members):
+    """Tickers whose first available price is on/after LATE_LISTING_CUTOFF."""
+    first = pd.to_datetime(pd.Series({t: prices[t].first_valid_index() for t in prices.columns}))
+    late = first[first >= pd.Timestamp(LATE_LISTING_CUTOFF)]
+    late = late.rename("first_date").rename_axis("ticker").reset_index()
+    info = members[["ticker", "name", "sector", "sub_industry"]].drop_duplicates("ticker")
+    late = late.merge(info, on="ticker", how="left")
+    late["first_date"] = late["first_date"].dt.date
+    return late.sort_values("first_date").reset_index(drop=True)
+
+
 # ----------------------------------------------------------------------------
 # 2. FACTORS
 # ----------------------------------------------------------------------------
-def build_factors(members, rets, ff):
-    """S&P 493 benchmark and AI factors v1/v2, aligned with Fama-French dates."""
-    ai = [t for t in AI_BASKET if t in rets.columns]
-    comp = [t for t in COMPARABLE_TECH if t in rets.columns]
-    non_ai = [t for t in members["ticker"] if t in rets.columns and t not in AI_BASKET]
+def build_factors(members, rets, ff, exclude=()):
+    """S&P 493 benchmark and AI factors v1/v2, aligned with Fama-French dates.
+
+    Tickers in `exclude` (late listings) are left out of every basket.
+    """
+    exclude = set(exclude)
+    ai = [t for t in AI_BASKET if t in rets.columns and t not in exclude]
+    comp = [t for t in COMPARABLE_TECH if t in rets.columns and t not in exclude]
+    non_ai = [t for t in members["ticker"]
+              if t in rets.columns and t not in AI_BASKET and t not in exclude]
 
     f = pd.DataFrame(index=rets.index)
     f["AI_basket"] = rets[ai].mean(axis=1)
@@ -197,7 +219,9 @@ def regress_all(test_tickers, rets, f, members, ai_col, mkt_col):
     res = pd.DataFrame(out)
     if "beta_ai_post" in res and "beta_ai_pre" in res:
         res["beta_ai_change"] = res["beta_ai_post"] - res["beta_ai_pre"]
-    return res.sort_values("beta_ai_full", ascending=False)
+    if "beta_ai_full" in res:
+        res = res.sort_values("beta_ai_full", ascending=False)
+    return res
 
 
 def summarize(res):
@@ -265,7 +289,14 @@ def main():
 
     rets = prices.sort_index().pct_change(fill_method=None)
     rets = rets.where(rets.abs() < 1.0)  # drop obviously bad prints (>100% daily moves)
-    f = build_factors(members, rets, ff)
+
+    late = find_late_listings(prices, members)
+    late_set = set(late["ticker"])
+    late.to_csv(RESULTS / "late_listings.csv", index=False)
+    print(f"Excluding {len(late)} late listings (first price on/after {LATE_LISTING_CUTOFF}) "
+          f"from factors and main regressions: {', '.join(late['ticker'])}")
+
+    f = build_factors(members, rets, ff, exclude=late_set)
     f.to_csv(CLEAN / "factors.csv")
     print(f"Factor data: {f.index.min().date()} to {f.index.max().date()} ({len(f)} days)")
     sanity_check(f)
@@ -274,6 +305,8 @@ def main():
     mkt_col = {"493": "MKT_493_RF", "sp500": "MKT_SP500_RF", "ff": "Mkt-RF"}[args.market]
     test = members.loc[~members["sector"].isin(TECH_SECTORS), "ticker"]
     test = [t for t in test if t in rets.columns and t not in AI_BASKET + COMPARABLE_TECH]
+    late_test = [t for t in test if t in late_set]
+    test = [t for t in test if t not in late_set]
     print(f"\nRunning regressions for {len(test)} non-tech stocks "
           f"(AI factor {args.factor}, market {args.market})...")
     res = regress_all(test, rets, f, members, ai_col, mkt_col)
@@ -282,7 +315,15 @@ def main():
     summarize(res)
     make_charts(f, res, ai_col)
 
-    print(f"\nSaved: {out.name}, sector_ai_beta.csv, factor_correlations.csv, and 2 charts in results/")
+    # Late listings: regressed against the same factors, but kept out of the
+    # summaries/charts. They have no pre-period, so their "full" = post only.
+    late_out = RESULTS / f"ai_betas_{args.factor}_{args.market}_late_listings.csv"
+    late_res = regress_all(late_test, rets, f, members, ai_col, mkt_col)
+    late_res.to_csv(late_out, index=False)
+    print(f"\nLate listings regressed separately for validation ({len(late_test)} stocks) -> {late_out.name}")
+
+    print(f"\nSaved: {out.name}, {late_out.name}, late_listings.csv, sector_ai_beta.csv, "
+          f"factor_correlations.csv, and 2 charts in results/")
 
 
 if __name__ == "__main__":
